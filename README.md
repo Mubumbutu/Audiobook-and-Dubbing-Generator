@@ -4,7 +4,7 @@
 
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-1.1.3-blue" />
+  <img alt="Version" src="https://img.shields.io/badge/version-1.2.0-blue" />
   <img alt="Python" src="https://img.shields.io/badge/Python-3.12-blue?logo=python&logoColor=white" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows-lightgrey" />
   <img alt="CUDA" src="https://img.shields.io/badge/CUDA-11.8%20%7C%2012.1%20%7C%2012.4-76b900?logo=nvidia&logoColor=white" />
@@ -31,92 +31,71 @@ A desktop application for AI-powered text-to-speech synthesis, Lektor-style audi
 
 ## Changelog
 
-<details>
-<summary><b>Version history</b> (click to expand)</summary>
+<details> <summary><b>Version history</b> (click to expand)</summary>
 
 <br>
 
+### [1.2.0] - In Development
+
+A major update focused on rebuilding the application.
+
+**Planned changes**
+
+- Major application refactoring and restructuring.
+- New TTS models and backends.
+- Improvements to the overall architecture, performance and usability.
+- Significant changes to the project system.
+
+**Important:** This update introduces major changes that make existing projects incompatible. All projects will need to be created from scratch.
+
+**Documentation**
+
+- The README is currently outdated and will be updated within the next few days.
+
 ### [1.1.3] - 2026-11-18
 
-Only one new model. If you already have update 1.1.2 installed, simply copy these files from GitHub into your application folder:
-install.bat
-start.bat
-app/breeze_2_backend.py
-install/breeze_2_install.bat
-install/breeze_2_requirements.txt
-
 **Added**
-- Breeze TTS 2 backend (English / Chinese only) with Voice Clone, Voice Design and Voice Direction modes, vocal events such as `(laugh)` / `[笑]`, optional seed and CFG scale. It runs as a local streaming server, so it needs an NVIDIA GPU with at least 8 GB of VRAM.
+
+- Breeze TTS 2 backend with Voice Clone, Voice Design and Voice Direction modes.
 
 ### [1.1.2] - 2026-11-17
 
-If you already have update 1.1.1 installed, simply copy these files from GitHub into your application folder:
-audio_utils.py
-core.py
-utils.py
-workers.py
-tabs/srt_tab.py
-tabs/ebook_tab.py
-
 **Added**
-- Added **Export TXT** button next to "Export subtitles" in both SRT fragments and Ebook fragments tabs. Each fragment is saved as a separate paragraph in a UTF-8 `.txt` file, prefixed with `[Speaker]` when a speaker is set for that fragment.
-- Added Space key shortcut to pause and resume the currently playing waveform (video or generated fragment) in both SRT fragments and Ebook fragments tabs. Playback resumes from the paused position instead of restarting.
 
-**Fixed**
-- Fixed the dubbed voice being inaudible on phones and some players when the source video had a multichannel (e.g. 5.1) audio track. The mono dubbing track was mixed only into the center channel, which many devices drop when downmixing. The dubbing track is now duplicated to both left and right channels, and the original audio is downmixed to stereo before mixing.
-- Lektor video export now always outputs stereo AAC audio (including the separate original track when "Keep original track" is enabled).
-- Fixed Audiobook Export saving FLAC, OGG and OPUS files as MP3 data under the wrong extension. FLAC is now written natively, and MP3 / OGG / OPUS are encoded with the proper ffmpeg codec (`libmp3lame`, `libvorbis`, `libopus`).
-- Audiobook Export no longer depends on `pydub`.
-- If ffmpeg is not available, MP3 / OGG / OPUS audiobook export now falls back to WAV with the correct file extension, and encoding errors are reported instead of silently producing a wrong file.
-- Fixed "Simulate dubbed audio with video" starting the dubbed audio from the beginning of the fragment when enabled during playback. The dubbed audio now starts at the position matching the current video playhead, and stays in sync after pause, resume and seek.
-- "Trim aggressiveness" is now reset to `0.00` after "Trim all selected" completes successfully.
-- Fixed the application freezing when generating very large numbers of Ebook fragments (thousands) with all of them selected. The interface now stays responsive during synthesis.
+- TXT export for SRT and Ebook fragments.
+- Spacebar shortcut for pausing and resuming playback.
 
-**Changed**
-- Exported lektor videos that had a 5.1 original track are now stereo instead of 5.1.
-- The "Model" section (model selection, download status and Load Model button) is now a collapsible section, expanded by default, like "Voice cloning" and "Generation parameters".
-- Pressing Space in the fragment list now controls playback instead of toggling the checkbox of the selected fragment.
-- Improved Ebook tab performance with large fragment lists: fragment lookups are indexed, the preview button state is refreshed with a short delay, generated files are registered in the file watcher in small batches after synthesis, and memory cleanup runs every 25 fragments instead of after every fragment.
-- Reading the duration of generated audio files is faster, as only the file header is read.
+**Fixed & Improved**
+
+- Fixed audio issues, synchronization and export formats.
+- Improved performance when working with large Ebook projects.
+- Various UI, playback and stability improvements.
 
 ### [1.1.1] - 2026-11-16
 
-After this update, I recommend creating new projects. If you have an unfinished project, please complete it using the previous version.
-
 **Added**
-- ZONOS3-Mini backend (WSL2 / Docker / SGLang-Omni) - You need a minimum of 12 GB of VRAM and 32 GB of RAM. Additionally, in Docker Desktop, you need to allocate 20 GB of memory to the container.
 
-**Fixed**
-- Fixed file locking that blocked audio deletion while the player or dubbing simulation was active.
-- Fixed file renaming after fragment removal — no more stale files or `.__reorder__` leftovers.
-- Files that can't be deleted (e.g. locked by another process) are now moved to `__undo_backup` instead of cluttering the output folder.
-- Synthesis no longer fails with a "file in use" error when the video preview or dubbing simulation has an audio file open.
-- The Fragment preview panel now follows the currently playing fragment during video playback.
-- Clicking a fragment during playback now correctly shows the clicked fragment in the preview.
-- Clicking a fragment now scrolls the video to its timestamp again (fixed after a regression).
-- Merging fragments where only some (or none) of them have generated audio no longer produces a result incorrectly marked as "done". The merged fragment now correctly stays in "waiting" status with no audio attached, and a "Re-synthesis required." note appears in the status bar — in both the SRT tab and the Ebook tab.
-- Merge-by-gap in the SRT tab reports groups where not all fragments had audio as requiring re-synthesis instead of silently marking them as done.
-- The fragment list no longer jumps to the clicked fragment when the video is paused — the row is still highlighted and the video still seeks, but scrolling only happens during playback or when clicking the video waveform.
-- Fragment checkbox selections are now preserved across tree rebuilds (remove, merge, move, add, undo) and saved in the session file — in both the SRT and Ebook tabs.
-- The Ebook fragment filter now searches the full fragment text (not just the 75-character preview) and the speaker field, ignoring whitespace differences.
-- The filter is now reapplied automatically after the fragment list is rebuilt, so it no longer stops working after a rebuild.
-- All / None / Failed / Pending now affect only visible fragments when a filter is active — hidden fragments are unchecked and no longer silently included in TTS.
-- And many smaller fixes.
+- ZONOS3-Mini backend (WSL2 / Docker / SGLang-Omni).
+
+**Fixed & Improved**
+
+- Fixed file handling, fragment management, selection and filtering.
+- Improved playback, preview and synthesis stability.
+- Various additional bug fixes.
 
 ### [1.1.0] - 2026-11-01
+
 **Added**
-- Added 4 new models: Veena, Maya1, Maya2, and Audio 8 Realistic 0.6b.
+
+- Four new models: Veena, Maya1, Maya2 and Audio 8 Realistic 0.6b.
 
 **Changed**
-- Updated file loading for the Ebook Fragments tab. In addition to splitting text into individual sentences, it now also merges sentences that were split.
-- Modified the `Del` keyboard shortcut. It can now also select Mute instead of requiring a dedicated shortcut, improving convenience.
 
-**Fixed**
-- Minor fixes and improvements.
+- Improved Ebook text splitting and keyboard shortcuts.
 
 ### [1.0.0] - 2026-10-23
-**Added**
-- Initial public release version 1.0.0.
+
+- Initial public release.
 
 </details>
 
