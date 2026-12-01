@@ -84,19 +84,76 @@ def run_nemotron(model, audio, sample_rate, cfg, options):
     return output
 
 
+def apply_bandwidth_extension(audio, source_rate, target_rate):
+    target_rate = int(target_rate)
+
+    allowed_rates = (
+        8000,
+        16000,
+        22050,
+        24000,
+        32000,
+        44100,
+        48000,
+    )
+
+    if target_rate not in allowed_rates:
+        raise ValueError(
+            f"Unsupported Bandwidth Extension sample rate: {target_rate} Hz."
+        )
+
+    if int(source_rate) == target_rate:
+        return audio, target_rate
+
+    try:
+        import librosa
+
+        waveform = librosa.resample(
+            audio.cpu().numpy(),
+            orig_sr=int(source_rate),
+            target_sr=target_rate,
+            res_type="kaiser_best",
+        )
+
+        return (
+            torch.from_numpy(np.ascontiguousarray(waveform, dtype=np.float32)),
+            target_rate,
+        )
+
+    except Exception as librosa_error:
+        try:
+            resampled = torchaudio.functional.resample(
+                audio.float(),
+                int(source_rate),
+                target_rate,
+            )
+            return resampled.float(), target_rate
+
+        except Exception as fallback_error:
+            raise RuntimeError(
+                f"Bandwidth Extension failed. "
+                f"librosa: {librosa_error}; "
+                f"torchaudio: {fallback_error}"
+            ) from fallback_error
+
 def main(manifest_path):
     with open(manifest_path, "r", encoding="utf-8") as handle:
         manifest = json.load(handle)
+    
     model_id = manifest["model_id"]
     model_dir = manifest["model_dir"]
     options = manifest.get("options", {})
+    
     if not torch.cuda.is_available():
         raise RuntimeError("NVIDIA RE-USE inference requires a CUDA-enabled NVIDIA GPU.")
+    
     device = torch.device("cuda")
     sys.path.insert(0, model_dir)
+    
     from utils.util import load_config, pad_or_trim_to_match
     config_path = os.path.join(model_dir, "config.json")
     cfg = load_config(config_path)
+    
     if model_id == "nvidia/Real-time_RE-USE":
         from models.streaming_generator_SEMamba_time_d1_random_layer_ahead_sep_conv import SEMamba_decoder_list
         model = SEMamba_decoder_list.from_pretrained(model_dir, cfg=cfg).to(device)
@@ -107,22 +164,43 @@ def main(manifest_path):
         runner = run_nemotron
     else:
         raise ValueError("Unsupported NVIDIA RE-USE model: " + str(model_id))
+    
     model.eval()
     status("NVIDIA model loaded. Processing input segments...")
+    
     tasks = manifest.get("tasks", [])
     for position, task in enumerate(tasks, 1):
         try:
             audio, sample_rate = load_audio(task["input_path"])
-            enhanced = runner(model, audio.to(device), sample_rate, cfg, options)
+            target_bwe_sr = options.get("bandwidth_extension_sr")
+            
+            if target_bwe_sr not in (None, ""):
+                audio, sample_rate = apply_bandwidth_extension(
+                    audio,
+                    sample_rate,
+                    target_bwe_sr,
+                )
+            
+            enhanced = runner(
+                model,
+                audio.to(device),
+                sample_rate,
+                cfg,
+                options,
+            )
+            
             enhanced = pad_or_trim_to_match(audio.to(device), enhanced, pad_value=1e-8)
             enhanced = enhanced.detach().float().cpu().squeeze(0).numpy()
+            
             os.makedirs(os.path.dirname(task["output_path"]), exist_ok=True)
             sf.write(task["output_path"], enhanced, sample_rate, subtype="PCM_24")
+            
         except Exception as exc:
             print(f"[error] Task {task.get('task_id', position)} failed: {exc}", file=sys.stderr, flush=True)
+            
         progress(f"{position}/{len(tasks)} input segments processed")
+        
     status("All chunks processed.")
-
 
 if __name__ == "__main__":
     try:
