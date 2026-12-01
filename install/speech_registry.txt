@@ -1,0 +1,4 @@
+# file|name|venv|marker
+# One line per speech extractor. file = installer in this folder, marker = file created in state\ by that installer.
+# Keep names free of ( ) characters.
+dbs_tiger_dnr.bat|DBS-TIGER-DnR|venv_dbs_tiger_dnr|speech_dbs_tiger_dnr.ok

@@ -1,0 +1,23 @@
+# id|display_name|venv_name|installer_script|notes
+# Add a row here when adding a backend; the matching app module must be named <venv stem>_backend.py
+1|Audio8 TTS Preview 0.6B|venv_audio8|audio8_install.bat|PyTorch; CPU/GPU
+2|Breeze TTS 2|venv_breeze_2|breeze_2_install.bat|CUDA; Windows best-effort; Linux recommended
+3|Chatterbox TTS|venv_chatterbox|chatterbox_install.bat|PyTorch; CPU/GPU
+4|Fish Speech S2 Pro|venv_fish_s2_pro|fish_s2_pro_install.bat|PyTorch; GPU recommended
+5|Higgs TTS 3|venv_higgs_wsl|higgs_wsl_install.bat|WSL2; Docker Desktop; NVIDIA GPU
+6|Kitten TTS 2|venv_kitten2|kitten2_install.bat|PyTorch/runtime per backend
+7|Libra TTS|venv_libra_tts|libra_tts_install.bat|Multilingual; NVIDIA CUDA or CPU ONNX Runtime
+8|Maya + Veena TTS|venv_maya_veena|maya_veena_install.bat|Shared environment
+9|Maya 2 TTS|venv_maya2|maya2_install.bat|PyTorch/runtime per backend
+10|Ming 3 TTS|venv_ming3|ming3_install.bat|PyTorch; model download in app
+11|MOSS TTS|venv_moss|moss_install.bat|Transformers 5.x; GPU recommended
+12|OGG TTS|venv_ogg_tts|ogg_tts_install.bat|Fish Speech code; PyTorch
+13|OmniVoice|venv_omnivoice|omnivoice_install.bat|PyTorch; shared installer helper
+14|Piper TTS|venv_piper|piper_install.bat|ONNX Runtime; CPU-friendly
+15|Qwen3-TTS|venv_qwen3|qwen3_install.bat|PyTorch; model download in app
+16|Reverb TTS|venv_reverb|reverb_install.bat|PyTorch; repository-backed
+17|Supertonic TTS|venv_supertonic|supertonic_install.bat|Standalone runtime
+18|TADA TTS|venv_tada|tada_install.bat|Gated model/token may be required
+19|VoxCPM 2|venv_voxcpm2|voxcpm2_install.bat|PyTorch; model download in app
+20|XTTS-v2|venv_xttsv2|xttsv2_install.bat|Coqui TTS; PyTorch
+21|Zonos 3 Mini|venv_zonos3_mini|zonos3_mini_install.bat|Transformers; Windows runtime
