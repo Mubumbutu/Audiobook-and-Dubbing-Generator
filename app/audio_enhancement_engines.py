@@ -33,6 +33,7 @@ MODEL_REGISTRY = {
         "model_dir": ROOT_DIR / "models" / "audio_enhancement" / "Real-time_RE-USE",
         "description": "Streaming speech enhancement with configurable exit layer and look-ahead.",
         "type": "reuse",
+        "supports_bandwidth_extension": True,
         "output_sample_rate": None,
     },
     "nvidia/NVIDIA-NemotronLabs-RE-USE": {
@@ -43,6 +44,7 @@ MODEL_REGISTRY = {
         "model_dir": ROOT_DIR / "models" / "audio_enhancement" / "NVIDIA-NemotronLabs-RE-USE",
         "description": "Universal speech enhancement. Uses the shared Audio Enhancement chunking settings; long unchunked inputs may require more GPU memory.",
         "type": "nemotron",
+        "supports_bandwidth_extension": True,
         "output_sample_rate": None,
     },
     "TigreGotico/audiosronnx-lavasr": {
@@ -77,6 +79,23 @@ MODEL_REGISTRY = {
         "output_sample_rate": 48000,
     },
 }
+
+BANDWIDTH_EXTENSION_OPTIONS = (
+    ("Disabled (preserve original SR)", None),
+    ("8 kHz", 8000),
+    ("16 kHz", 16000),
+    ("22.05 kHz", 22050),
+    ("24 kHz", 24000),
+    ("32 kHz", 32000),
+    ("44.1 kHz", 44100),
+    ("48 kHz (max)", 48000),
+)
+
+BANDWIDTH_EXTENSION_SAMPLE_RATES = frozenset(
+    sample_rate
+    for _, sample_rate in BANDWIDTH_EXTENSION_OPTIONS
+    if sample_rate is not None
+)
 
 CHUNK_DEFAULTS = {
     "mode": "smart",
@@ -413,56 +432,129 @@ class AudioEnhancementWorker(QThread):
         tasks = []
         fragment_meta = {}
         task_no = 0
+        model_type = MODEL_REGISTRY[self.model_id]["type"]
+        requested_bwe_sr = self.model_options.get("bandwidth_extension_sr")
+
+        if model_type in ("reuse", "nemotron") and requested_bwe_sr not in (None, ""):
+            try:
+                requested_bwe_sr = int(requested_bwe_sr)
+            except (TypeError, ValueError):
+                raise ValueError("Invalid Bandwidth Extension sample rate.")
+
+            if requested_bwe_sr not in BANDWIDTH_EXTENSION_SAMPLE_RATES:
+                raise ValueError(
+                    f"Unsupported Bandwidth Extension sample rate: {requested_bwe_sr} Hz."
+                )
+        else:
+            requested_bwe_sr = None
+
         for frag_no, frag in enumerate(self.fragments):
             if self._is_cancelled():
                 raise InterruptedError("Audio enhancement was cancelled.")
+
             source = Path(str(frag.get("output_path") or ""))
+
             if not source.is_file():
-                self.fragment_done.emit({"index": frag.get("index"), "ok": False,
-                                         "error": f"Audio file not found: {source}"})
+                self.fragment_done.emit({
+                    "index": frag.get("index"),
+                    "ok": False,
+                    "error": f"Audio file not found: {source}",
+                })
                 continue
+
             try:
-                audio, sr = sf.read(str(source), dtype="float32", always_2d=True)
+                audio, sr = sf.read(
+                    str(source),
+                    dtype="float32",
+                    always_2d=True,
+                )
             except Exception as exc:
-                self.fragment_done.emit({"index": frag.get("index"), "ok": False,
-                                         "error": f"Could not read audio: {exc}"})
+                self.fragment_done.emit({
+                    "index": frag.get("index"),
+                    "ok": False,
+                    "error": f"Could not read audio: {exc}",
+                })
                 continue
+
             if audio.size == 0 or int(sr) <= 0:
-                self.fragment_done.emit({"index": frag.get("index"), "ok": False,
-                                         "error": "The audio file is empty or has an invalid sample rate."})
+                self.fragment_done.emit({
+                    "index": frag.get("index"),
+                    "ok": False,
+                    "error": "The audio file is empty or has an invalid sample rate.",
+                })
                 continue
+
+            source_sr = int(sr)
             channel_count = int(audio.shape[1])
             mono = audio.mean(axis=1, dtype=np.float32)
-            chunks = plan_smart_chunks(mono[:, None], int(sr), self.chunk_settings)
+            chunks = plan_smart_chunks(
+                mono[:, None],
+                source_sr,
+                self.chunk_settings,
+            )
+
             process_audio = audio
-            process_sr = int(sr)
-            model_type = MODEL_REGISTRY[self.model_id]["type"]
-            if model_type in ("sidon", "mossformer2_sr"):
+            process_sr = source_sr
+
+            if model_type in ("reuse", "nemotron"):
+                if requested_bwe_sr is None and not 8000 <= process_sr <= 48000:
+                    target_sr = 48000 if process_sr > 48000 else 8000
+                    process_audio = _resample_audio(
+                        process_audio,
+                        process_sr,
+                        target_sr,
+                    )
+                    process_sr = target_sr
+
+            elif model_type in ("sidon", "mossformer2_sr"):
                 if process_sr < 16000:
                     self.fragment_done.emit({
                         "index": frag.get("index"),
                         "ok": False,
-                        "error": f"{MODEL_REGISTRY[self.model_id]['label']} requires source audio at 16 kHz or higher; this fragment is {process_sr} Hz.",
+                        "error": (
+                            f"{MODEL_REGISTRY[self.model_id]['label']} requires source audio "
+                            f"at 16 kHz or higher; this fragment is {process_sr} Hz."
+                        ),
                     })
                     continue
+
                 if process_sr != 16000:
-                    process_audio = _resample_audio(process_audio, process_sr, 16000)
+                    process_audio = _resample_audio(
+                        process_audio,
+                        process_sr,
+                        16000,
+                    )
                     process_sr = 16000
-            elif model_type in ("reuse", "nemotron", "lavasr") and not 8000 <= process_sr <= 48000:
+
+            elif model_type == "lavasr" and not 8000 <= process_sr <= 48000:
                 target_sr = 48000 if process_sr > 48000 else 8000
-                process_audio = _resample_audio(process_audio, process_sr, target_sr)
+                process_audio = _resample_audio(
+                    process_audio,
+                    process_sr,
+                    target_sr,
+                )
                 process_sr = target_sr
+
             fragment_tasks = []
             channel_indices = list(range(channel_count))
+
             for chunk_no, chunk in enumerate(chunks):
-                proc_start = int(round(chunk["start"] * process_sr / int(sr)))
-                proc_end = int(round(chunk["end"] * process_sr / int(sr)))
+                proc_start = int(round(chunk["start"] * process_sr / source_sr))
+                proc_end = int(round(chunk["end"] * process_sr / source_sr))
+
                 for channel in channel_indices:
                     channel_audio = process_audio[:, channel]
                     chunk_audio = channel_audio[proc_start:proc_end]
                     input_path = temp_dir / f"in_{task_no}.wav"
                     output_path = temp_dir / f"out_{task_no}.wav"
-                    sf.write(str(input_path), chunk_audio, process_sr, subtype="PCM_16")
+
+                    sf.write(
+                        str(input_path),
+                        chunk_audio,
+                        process_sr,
+                        subtype="PCM_16",
+                    )
+
                     task = {
                         "task_id": task_no,
                         "fragment_index": int(frag.get("index", frag_no)),
@@ -476,26 +568,46 @@ class AudioEnhancementWorker(QThread):
                         "core_start": chunk["core_start"],
                         "core_end": chunk["core_end"],
                     }
+
                     tasks.append(task)
                     fragment_tasks.append(task)
                     task_no += 1
-            model_slug = re.sub(r"[^a-z0-9]+", "_", self.model_id.lower()).strip("_")
+
+            model_slug = re.sub(
+                r"[^a-z0-9]+",
+                "_",
+                self.model_id.lower(),
+            ).strip("_")
+
             out_dir = source.parent / "audio_enhanced" / model_slug
             out_dir.mkdir(parents=True, exist_ok=True)
+
             final_path = out_dir / f"{source.stem}_{uuid.uuid4().hex[:8]}_enhanced.wav"
-            output_sr = int(MODEL_REGISTRY[self.model_id].get("output_sample_rate") or sr)
+
+            if model_type in ("reuse", "nemotron") and requested_bwe_sr is not None:
+                output_sr = requested_bwe_sr
+            else:
+                output_sr = int(
+                    MODEL_REGISTRY[self.model_id].get("output_sample_rate")
+                    or source_sr
+                )
+
             fragment_meta[int(frag.get("index", frag_no))] = {
                 "index": int(frag.get("index", frag_no)),
                 "source": str(source),
                 "output": str(final_path),
-                "source_sample_rate": int(sr),
+                "source_sample_rate": source_sr,
                 "output_sample_rate": output_sr,
                 "frames": len(mono),
-                "output_frames": max(1, int(round(len(mono) * output_sr / int(sr)))),
+                "output_frames": max(
+                    1,
+                    int(round(len(mono) * output_sr / source_sr)),
+                ),
                 "channels": channel_count,
                 "chunks": chunks,
                 "tasks": fragment_tasks,
             }
+
         return tasks, fragment_meta
 
     def _reassemble(self, meta: Dict) -> np.ndarray:
@@ -764,22 +876,52 @@ class AudioEnhancementPanel:
         self.model_description.setText(spec["description"])
         self.model_description.setToolTip(spec["description"])
         kind = spec["type"]
+
+        if spec.get("supports_bandwidth_extension"):
+            bandwidth_combo = QComboBox()
+            for label, sample_rate in BANDWIDTH_EXTENSION_OPTIONS:
+                bandwidth_combo.addItem(label, sample_rate)
+            bandwidth_combo.setCurrentIndex(0)
+            self.model_controls["bandwidth_extension_sr"] = bandwidth_combo
+            self._add_model_control(
+                "Bandwidth extension",
+                bandwidth_combo,
+                "Select the sample rate used before RE-USE inference. "
+                "The enhanced output is saved at the selected rate. "
+                "Disabled preserves the source sample rate.",
+            )
+
         if kind == "reuse":
             exit_layer = QSpinBox()
             exit_layer.setRange(3, 12)
             exit_layer.setValue(6)
             self.model_controls["exit_layer"] = exit_layer
-            self._add_model_control("Exit layer", exit_layer, "Select the decoder exit layer used by the official offline inference path. Higher layers may improve quality at increased latency.")
+            self._add_model_control(
+                "Exit layer",
+                exit_layer,
+                "Select the decoder exit layer used by the official offline inference path. Higher layers may improve quality at increased latency.",
+            )
+
             look_ahead = QSpinBox()
             look_ahead.setRange(0, 2)
             look_ahead.setValue(1)
             self.model_controls["look_ahead_frames"] = look_ahead
-            self._add_model_control("Look-ahead frames", look_ahead, "Number of future frames used by the streaming decoder. More look-ahead increases latency.")
-            warning = QLabel("Research and development use only. Check the NVIDIA model license before commercial deployment.")
+            self._add_model_control(
+                "Look-ahead frames",
+                look_ahead,
+                "Number of future frames used by the streaming decoder. More look-ahead increases latency.",
+            )
+
+            warning = QLabel(
+                "Research and development use only. Check the NVIDIA model license before commercial deployment."
+            )
             warning.setWordWrap(True)
             warning.setStyleSheet(f"color:{C['warning']};font-size:10px;")
-            warning.setToolTip("NVIDIA Real-time RE-USE is distributed under NVIDIA's non-commercial research license.")
+            warning.setToolTip(
+                "NVIDIA Real-time RE-USE is distributed under NVIDIA's non-commercial research license."
+            )
             self.model_options_layout.addWidget(warning)
+
         elif kind == "nemotron":
             info = QLabel(
                 "Uses the shared Audio Enhancement chunking settings above. "
@@ -793,11 +935,18 @@ class AudioEnhancementPanel:
                 "Very long inputs processed with None may require substantial GPU memory."
             )
             self.model_options_layout.addWidget(info)
-            warning = QLabel("Windows execution uses the included pure-PyTorch Mamba compatibility shim. The upstream model card currently lists Linux as the supported operating system.")
+
+            warning = QLabel(
+                "Windows execution uses the included pure-PyTorch Mamba compatibility shim. "
+                "The upstream model card currently lists Linux as the supported operating system."
+            )
             warning.setWordWrap(True)
             warning.setStyleSheet(f"color:{C['warning']};font-size:10px;")
-            warning.setToolTip("Native Windows inference is provided as a compatibility path and is not listed as an officially supported platform by NVIDIA.")
+            warning.setToolTip(
+                "Native Windows inference is provided as a compatibility path and is not listed as an officially supported platform by NVIDIA."
+            )
             self.model_options_layout.addWidget(warning)
+
         elif kind == "sidon":
             quantization = QComboBox()
             quantization.addItem("Choose model precision...", "")
@@ -808,9 +957,11 @@ class AudioEnhancementPanel:
             quantization.setCurrentIndex(0)
             self.model_controls["quantization"] = quantization
             self._add_model_control(
-                "Model precision", quantization,
-                "Choose which GGUF file to use. Only the selected variant is downloaded the first time you process audio with Sidon. Downloaded variants are kept for future use. Q8_0 is the high-fidelity quantization; F16 is the reference file."
+                "Model precision",
+                quantization,
+                "Choose which GGUF file to use. Only the selected variant is downloaded the first time you process audio with Sidon. Downloaded variants are kept for future use. Q8_0 is the high-fidelity quantization; F16 is the reference file.",
             )
+
             info = QLabel(
                 "Multilingual speech restoration. Reduces noise and reverberation and restores bandwidth. "
                 "Input: 16 kHz mono. Output: 48 kHz mono. CrispASR automatically selects NVIDIA CUDA or CPU. "
@@ -822,12 +973,20 @@ class AudioEnhancementPanel:
                 "Each selected file is downloaded once and cached in the model directory."
             )
             self.model_options_layout.addWidget(info)
+
         elif kind == "mossformer2_sr":
-            info = QLabel("Speech super-resolution from 16 kHz to 48 kHz. Reconstructs high-frequency detail; it does not remove noise or reverberation. GPU acceleration is selected automatically by ONNX Runtime.")
+            info = QLabel(
+                "Speech super-resolution from 16 kHz to 48 kHz. Reconstructs high-frequency detail; "
+                "it does not remove noise or reverberation. GPU acceleration is selected automatically by ONNX Runtime."
+            )
             info.setWordWrap(True)
             info.setStyleSheet(f"color:{C['warning']};font-size:10px;")
-            info.setToolTip("This ONNX export uses fixed 8-second inference windows with internal overlap. A GPU is strongly recommended; CPU fallback is available but can be much slower and memory intensive.")
+            info.setToolTip(
+                "This ONNX export uses fixed 8-second inference windows with internal overlap. "
+                "A GPU is strongly recommended; CPU fallback is available but can be much slower and memory intensive."
+            )
             self.model_options_layout.addWidget(info)
+
         elif kind == "lavasr":
             info = QLabel(
                 "DPDFNet removes noise first. Narrowband input (below 22.05 kHz) is then extended "
@@ -843,6 +1002,7 @@ class AudioEnhancementPanel:
                 "or higher and applies full-band DPDFNet denoising instead."
             )
             self.model_options_layout.addWidget(info)
+
         self.model_options_layout.addStretch(1)
 
     def _chunk_settings(self) -> Dict:
