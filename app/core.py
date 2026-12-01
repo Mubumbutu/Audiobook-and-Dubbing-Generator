@@ -102,7 +102,12 @@ from diarize_engines import (
 )
 from speech_extractor_engines import choose_engine_dialog as choose_speech_extractor_dialog, DEFAULT_ENGINE_ID, DEFAULT_MODEL_ID
 from audio_enhancement_engines import (
-    AudioEnhancementPanel, AudioEnhancementWorker, MODEL_REGISTRY, _python_for,
+    AudioEnhancementPanel,
+    AudioEnhancementWorker,
+    MODEL_REGISTRY,
+    _python_for,
+    BANDWIDTH_EXTENSION_OPTIONS,
+    BANDWIDTH_EXTENSION_SAMPLE_RATES,
 )
 
 from audio_utils import (
@@ -276,6 +281,8 @@ class MainWindow(QMainWindow):
     _ref_audio_enhancement_info = _ctx_attr("_ref_audio_enhancement_info")
     _ref_audio_enhancement_variant_row = _ctx_attr("_ref_audio_enhancement_variant_row")
     _ref_audio_enhancement_variant_combo = _ctx_attr("_ref_audio_enhancement_variant_combo")
+    _ref_audio_enhancement_bwe_row = _ctx_attr("_ref_audio_enhancement_bwe_row")
+    _ref_audio_enhancement_bwe_combo = _ctx_attr("_ref_audio_enhancement_bwe_combo")
     _param_widgets = _ctx_attr("_param_widgets")
     _param_row_widgets = _ctx_attr("_param_row_widgets")
     _token_hint_lbl = _ctx_attr("_token_hint_lbl")
@@ -917,6 +924,33 @@ class MainWindow(QMainWindow):
         variant_layout.addWidget(self._ref_audio_enhancement_variant_combo, 1)
         ref_ae_layout.addWidget(self._ref_audio_enhancement_variant_row)
         self._ref_audio_enhancement_variant_row.setVisible(False)
+        self._ref_audio_enhancement_bwe_row = QWidget()
+        bwe_layout = QHBoxLayout(self._ref_audio_enhancement_bwe_row)
+        bwe_layout.setContentsMargins(0, 0, 0, 0)
+        bwe_layout.setSpacing(6)
+
+        bwe_label = QLabel("Bandwidth extension:")
+        bwe_label.setStyleSheet(f"color:{C['text2']};font-size:11px;")
+        bwe_label.setFixedWidth(112)
+
+        self._ref_audio_enhancement_bwe_combo = QComboBox()
+
+        for label, sample_rate in BANDWIDTH_EXTENSION_OPTIONS:
+            self._ref_audio_enhancement_bwe_combo.addItem(
+                label,
+                sample_rate,
+            )
+
+        self._ref_audio_enhancement_bwe_combo.setToolTip(
+            "Select the sample rate used by supported NVIDIA RE-USE models. "
+            "The enhanced reference audio is saved at the selected rate."
+        )
+
+        bwe_layout.addWidget(bwe_label)
+        bwe_layout.addWidget(self._ref_audio_enhancement_bwe_combo, 1)
+
+        ref_ae_layout.addWidget(self._ref_audio_enhancement_bwe_row)
+        self._ref_audio_enhancement_bwe_row.setVisible(False)
 
         self._ref_audio_enhancement_info = QLabel("")
         self._ref_audio_enhancement_info.setWordWrap(True)
@@ -2423,65 +2457,118 @@ class MainWindow(QMainWindow):
             self._ref_audio_enhancement_model_combo,
             self._ref_audio_enhancement_info,
             self._ref_audio_enhancement_variant_row,
+            self._ref_audio_enhancement_bwe_row,
         )
 
-    def _apply_enhancement_model_ui(self, combo, info, variant_row):
+    def _apply_enhancement_model_ui(self, combo, info, variant_row, bandwidth_row=None):
         if combo is None:
             return
+
         spec = MODEL_REGISTRY.get(combo.currentData())
+
         if spec is None:
             info.setText("")
             variant_row.setVisible(False)
+
+            if bandwidth_row is not None:
+                bandwidth_row.setVisible(False)
+
             return
+
         info.setText(spec.get("description", ""))
         info.setToolTip(spec.get("description", ""))
+
         variant_row.setVisible(spec.get("type") == "sidon")
+
+        if bandwidth_row is not None:
+            bandwidth_row.setVisible(
+                bool(spec.get("supports_bandwidth_extension"))
+            )
 
     def _reference_audio_enhancement_options_for_selection(self):
         return self._enhancement_selection(
             self._ref_audio_enhancement_model_combo,
             self._ref_audio_enhancement_variant_combo,
+            self._ref_audio_enhancement_bwe_combo,
         )
 
-    def _enhancement_selection(self, model_combo, variant_combo):
+    def _enhancement_selection(self, model_combo, variant_combo, bandwidth_combo=None):
         model_id = model_combo.currentData()
         spec = MODEL_REGISTRY.get(model_id)
         if spec is None:
-            QMessageBox.warning(self, "Audio Enhancement", "Select an audio enhancement model.")
+            QMessageBox.warning(
+                self,
+                "Audio Enhancement",
+                "Select an audio enhancement model.",
+            )
             return None, None, None
-
+        
         options = {}
         model_type = spec.get("type")
         if model_type == "reuse":
-            options = {"exit_layer": 6, "look_ahead_frames": 1}
+            options = {
+                "exit_layer": 6,
+                "look_ahead_frames": 1,
+            }
         elif model_type == "sidon":
             variant = variant_combo.currentData()
             if variant not in ("q8_0", "q6_k", "q4_k", "f16"):
                 QMessageBox.information(
-                    self, "Choose Sidon model precision",
+                    self,
+                    "Choose Sidon model precision",
                     "Select a GGUF precision before processing the reference audio. "
-                    "Only the selected variant is downloaded on first use."
+                    "Only the selected variant is downloaded on first use.",
                 )
                 return None, None, None
             options["quantization"] = variant
-
+            
+        if spec.get("supports_bandwidth_extension"):
+            bandwidth_sr = (
+                bandwidth_combo.currentData()
+                if bandwidth_combo is not None
+                else None
+            )
+            if bandwidth_sr not in (None, ""):
+                try:
+                    bandwidth_sr = int(bandwidth_sr)
+                except (TypeError, ValueError):
+                    QMessageBox.warning(
+                        self,
+                        "Audio Enhancement",
+                        "Select a valid Bandwidth Extension sample rate.",
+                    )
+                    return None, None, None
+                if bandwidth_sr not in BANDWIDTH_EXTENSION_SAMPLE_RATES:
+                    QMessageBox.warning(
+                        self,
+                        "Audio Enhancement",
+                        "The selected Bandwidth Extension sample rate is not supported.",
+                    )
+                    return None, None, None
+            else:
+                bandwidth_sr = None
+            options["bandwidth_extension_sr"] = bandwidth_sr
+            
         python_path = _python_for(spec)
         if not python_path.is_file():
             QMessageBox.warning(
-                self, "Audio Enhancement environment missing",
+                self,
+                "Audio Enhancement environment missing",
                 f"The environment for {spec['label']} is not installed.\n\n"
-                "Run install\\install_audio_enhancement.bat and install this model."
+                "Run install\\install_audio_enhancement.bat and install this model.",
             )
             return None, None, None
-
+            
         panel = getattr(self, "_audio_enhancement_panel", None)
         if panel is not None and not panel._model_assets_ready(spec):
             QMessageBox.warning(
-                self, "Audio Enhancement model not installed",
+                self,
+                "Audio Enhancement model not installed",
                 f"The model files for {spec['label']} are missing or incomplete.\n\n"
-                "Run install\\install_audio_enhancement.bat and install this model."
+                "Run install\\install_audio_enhancement.bat and install this model.",
             )
             return None, None, None
+            
         return model_id, spec, options
 
     def _set_reference_audio_path(self, path: str):
@@ -3665,35 +3752,67 @@ class MainWindow(QMainWindow):
 
         model_row = QHBoxLayout()
         model_row.setSpacing(6)
+
         model_lbl = QLabel("Model:")
         model_lbl.setStyleSheet(f"color:{C['text2']};font-size:11px;")
         model_lbl.setFixedWidth(72)
+
         model_combo = QComboBox()
         model_combo.setToolTip(
             "Select the speech enhancement model used for this reference recording."
         )
+
         for model_id, model_spec in MODEL_REGISTRY.items():
             model_combo.addItem(model_spec["label"], model_id)
+
         model_row.addWidget(model_lbl)
         model_row.addWidget(model_combo, 1)
         lay.addLayout(model_row)
+
+        bwe_row = QWidget()
+        bwe_lay = QHBoxLayout(bwe_row)
+        bwe_lay.setContentsMargins(0, 0, 0, 0)
+        bwe_lay.setSpacing(6)
+
+        bwe_lbl = QLabel("Bandwidth extension:")
+        bwe_lbl.setStyleSheet(f"color:{C['text2']};font-size:11px;")
+        bwe_lbl.setFixedWidth(112)
+
+        bwe_combo = QComboBox()
+
+        for label, sample_rate in BANDWIDTH_EXTENSION_OPTIONS:
+            bwe_combo.addItem(label, sample_rate)
+
+        bwe_combo.setToolTip(
+            "Select the sample rate used by supported NVIDIA RE-USE models. "
+            "The enhanced reference audio is saved at the selected rate."
+        )
+
+        bwe_lay.addWidget(bwe_lbl)
+        bwe_lay.addWidget(bwe_combo, 1)
+        lay.addWidget(bwe_row)
+        bwe_row.setVisible(False)
 
         variant_row = QWidget()
         variant_lay = QHBoxLayout(variant_row)
         variant_lay.setContentsMargins(0, 0, 0, 0)
         variant_lay.setSpacing(6)
+
         variant_lbl = QLabel("Sidon precision:")
         variant_lbl.setStyleSheet(f"color:{C['text2']};font-size:11px;")
         variant_lbl.setFixedWidth(92)
+
         variant_combo = QComboBox()
         variant_combo.addItem("Choose variant...", "")
         variant_combo.addItem("Q8_0 — highest fidelity (320 MiB)", "q8_0")
         variant_combo.addItem("Q6_K — balanced (281 MiB)", "q6_k")
         variant_combo.addItem("Q4_K — smallest (240 MiB)", "q4_k")
         variant_combo.addItem("F16 — reference precision (470 MiB)", "f16")
+
         variant_combo.setToolTip(
             "Choose the Sidon GGUF file. Only the selected variant is downloaded on first use."
         )
+
         variant_lay.addWidget(variant_lbl)
         variant_lay.addWidget(variant_combo, 1)
         lay.addWidget(variant_row)
@@ -3703,30 +3822,51 @@ class MainWindow(QMainWindow):
         info.setWordWrap(True)
         info.setStyleSheet(f"color:{C['text3']};font-size:10px;")
         lay.addWidget(info)
+
         options.setVisible(False)
 
-        # Start from the model/variant chosen in the single-speaker panel.
         main_model = self._ref_audio_enhancement_model_combo
         main_variant = self._ref_audio_enhancement_variant_combo
+        main_bwe = self._ref_audio_enhancement_bwe_combo
+
         if main_model is not None:
             idx = model_combo.findData(main_model.currentData())
             if idx >= 0:
                 model_combo.setCurrentIndex(idx)
+
         if main_variant is not None:
             idx = variant_combo.findData(main_variant.currentData())
             if idx >= 0:
                 variant_combo.setCurrentIndex(idx)
-        self._apply_enhancement_model_ui(model_combo, info, variant_row)
 
-        model_combo.currentIndexChanged.connect(
-            lambda _i, c=model_combo, i=info, v=variant_row:
-                self._apply_enhancement_model_ui(c, i, v)
+        if main_bwe is not None:
+            idx = bwe_combo.findData(main_bwe.currentData())
+            if idx >= 0:
+                bwe_combo.setCurrentIndex(idx)
+
+        self._apply_enhancement_model_ui(
+            model_combo,
+            info,
+            variant_row,
+            bwe_row,
         )
 
-        def _on_toggled(checked, o=options, c=model_combo, i=info, v=variant_row):
+        model_combo.currentIndexChanged.connect(
+            lambda _i, c=model_combo, i=info, v=variant_row, b=bwe_row:
+                self._apply_enhancement_model_ui(c, i, v, b)
+        )
+
+        def _on_toggled(
+            checked,
+            o=options,
+            c=model_combo,
+            i=info,
+            v=variant_row,
+            b=bwe_row,
+        ):
             o.setVisible(bool(checked))
             if checked:
-                self._apply_enhancement_model_ui(c, i, v)
+                self._apply_enhancement_model_ui(c, i, v, b)
 
         chk.toggled.connect(_on_toggled)
 
@@ -3736,6 +3876,8 @@ class MainWindow(QMainWindow):
             "ae_model_combo": model_combo,
             "ae_variant_combo": variant_combo,
             "ae_variant_row": variant_row,
+            "ae_bwe_combo": bwe_combo,
+            "ae_bwe_row": bwe_row,
             "ae_info": info,
         }
 
@@ -3949,7 +4091,9 @@ class MainWindow(QMainWindow):
                 sr_cbo.currentData() is not None,
             ])
             model_id, _spec, model_options = self._enhancement_selection(
-                sv["ae_model_combo"], sv["ae_variant_combo"]
+                sv["ae_model_combo"],
+                sv["ae_variant_combo"],
+                sv["ae_bwe_combo"],
             )
             if not model_id:
                 return
