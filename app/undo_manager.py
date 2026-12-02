@@ -30,13 +30,15 @@ def snapshot_fragments(fragments: List[Dict], with_files: bool, copy_files: bool
     if not with_files:
         return state
 
+    path_keys = ('output_path', 'audio_enhancement_original_path', 'audio_enhancement_previous_path')
     paths: List[str] = []
     seen = set()
     for frag in fragments:
-        path = frag.get('output_path')
-        if path and path not in seen and os.path.exists(path):
-            seen.add(path)
-            paths.append(path)
+        for key in path_keys:
+            path = frag.get(key)
+            if path and path not in seen and os.path.exists(path):
+                seen.add(path)
+                paths.append(path)
 
     state['files'] = []
     if not paths:
@@ -83,8 +85,13 @@ def restore_snapshot_files(state: Dict, current_fragments: List[Dict], file_watc
 
     available = [(orig, backup) for orig, backup in files if os.path.exists(backup)]
     missing = [orig for orig, backup in files if not os.path.exists(backup)]
+    path_keys = ('output_path', 'audio_enhancement_original_path', 'audio_enhancement_previous_path')
     current_paths = {f.get('output_path') for f in current_fragments if f.get('output_path')}
-    targets = set(current_paths) | {orig for orig, _ in files}
+    current_extra = {
+        f.get(key) for f in current_fragments for key in path_keys[1:] if f.get(key)
+    }
+    watch_paths = {f.get('output_path') for f in (state.get('fragments') or []) if f.get('output_path')}
+    targets = set(current_paths) | current_extra | {orig for orig, _ in files}
 
     for path in targets:
         file_watcher.removePath(path)
@@ -131,7 +138,8 @@ def restore_snapshot_files(state: Dict, current_fragments: List[Dict], file_watc
         raise
 
     for orig in restored:
-        file_watcher.addPath(orig)
+        if orig in watch_paths:
+            file_watcher.addPath(orig)
 
     if staging:
         shutil.rmtree(staging, ignore_errors=True)
@@ -319,6 +327,11 @@ class UndoManager:
         tab = self._tab_for(scope)
         if tab is not None and getattr(tab, '_is_running', False):
             self.main._set_status("Cannot undo or redo while synthesis is running.", C["warning"])
+            return
+
+        from audio_enhancement_engines import is_audio_enhancement_running
+        if is_audio_enhancement_running():
+            self.main._set_status("Cannot undo or redo while audio enhancement is running.", C["warning"])
             return
 
         for cleanup_tab in (getattr(self.main, 'srt_tab', None), getattr(self.main, 'ebook_tab', None)):
