@@ -45,7 +45,7 @@ from widgets import FragmentTreeWidget, TimingIssuesDialog
 from utils import (
     _get_last_dir, _set_last_dir, _fmt, _fmt_ms,
     _get_wav_duration, _open_file, _ref_audio_hash,
-    _peak_normalize, _normalize_final,
+    _peak_normalize, _normalize_final, _enhanced_fragments_sample_rate,
     _detect_srt_language, _convert_numbers_in_text, _number_words_supported,
 )
 from workers import TTSWorker
@@ -2821,6 +2821,50 @@ class EbookTab(BaseTab):
                             time.sleep(delay)
                 return False, last_exc
 
+            protected_keys = ("audio_enhancement_original_path", "audio_enhancement_previous_path")
+
+            def _is_protected(path: str) -> bool:
+                key = _norm(path)
+                for other in self._ebook_fragments:
+                    for protected_key in protected_keys:
+                        value = other.get(protected_key)
+                        if value and _norm(value) == key:
+                            return True
+                return False
+
+            def _retarget_protected(old_path: str, new_path: str) -> None:
+                old_key = _norm(old_path)
+                for other in self._ebook_fragments:
+                    for protected_key in protected_keys:
+                        value = other.get(protected_key)
+                        if value and _norm(value) == old_key:
+                            other[protected_key] = new_path
+
+            def _relocate_protected(path: str) -> Optional[str]:
+                keep_dir = os.path.join(os.path.dirname(path), "audio_enhanced", "_originals")
+                try:
+                    os.makedirs(keep_dir, exist_ok=True)
+                except OSError as mk_err:
+                    logger.warning(f"Cannot create originals folder {keep_dir}: {mk_err}")
+                    return None
+                stem, ext = os.path.splitext(os.path.basename(path))
+                candidate = os.path.join(keep_dir, f"{stem}{ext}")
+                n = 1
+                while os.path.exists(candidate):
+                    candidate = os.path.join(keep_dir, f"{stem}_{n}{ext}")
+                    n += 1
+                try:
+                    self._file_watcher.removePath(path)
+                except Exception:
+                    pass
+                ok, err = _safe_rename(path, candidate)
+                if not ok:
+                    logger.warning(f"Cannot relocate protected audio {path}: {err}")
+                    return None
+                _retarget_protected(path, candidate)
+                logger.info(f"Relocated original audio {path} -> {candidate}")
+                return candidate
+
             owned = {
                 _norm(f['output_path']) for f in self._ebook_fragments if f.get('output_path')
             }
@@ -2831,7 +2875,7 @@ class EbookTab(BaseTab):
                 root, ext = os.path.splitext(src)
                 candidate = f"{root}.__reorder__{ext}"
                 n = 1
-                while os.path.exists(candidate) or _norm(candidate) in owned:
+                while os.path.exists(candidate) or _norm(candidate) in owned or _is_protected(candidate):
                     candidate = f"{root}.__reorder__{n}{ext}"
                     n += 1
                 return candidate
@@ -2855,6 +2899,7 @@ class EbookTab(BaseTab):
                 if ok:
                     frag['output_path'] = tmp
                     owned.add(_norm(tmp))
+                    _retarget_protected(src, tmp)
                 else:
                     logger.warning(f"Reorder phase 1 failed for {src}: {err}")
 
@@ -2881,21 +2926,24 @@ class EbookTab(BaseTab):
                             next_pending.append(frag)
                             continue
                         cleared = False
-                        try:
-                            os.remove(dst)
-                            cleared = True
-                            logger.info(f"Removed orphan reorder target: {dst}")
-                        except Exception as rm_err:
-                            logger.warning(f"Cannot remove orphan target {dst}: {rm_err}")
-                        if not cleared:
+                        if _is_protected(dst):
+                            cleared = _relocate_protected(dst) is not None
+                        else:
                             try:
-                                os.makedirs(backup_dir, exist_ok=True)
-                                bdst = os.path.join(backup_dir, f"{ts}_{os.path.basename(dst)}")
-                                shutil.move(dst, bdst)
+                                os.remove(dst)
                                 cleared = True
-                                logger.info(f"Moved orphan target to backup: {bdst}")
-                            except Exception as mv_err:
-                                logger.error(f"Cannot move orphan target {dst}: {mv_err}")
+                                logger.info(f"Removed orphan reorder target: {dst}")
+                            except Exception as rm_err:
+                                logger.warning(f"Cannot remove orphan target {dst}: {rm_err}")
+                            if not cleared:
+                                try:
+                                    os.makedirs(backup_dir, exist_ok=True)
+                                    bdst = os.path.join(backup_dir, f"{ts}_{os.path.basename(dst)}")
+                                    shutil.move(dst, bdst)
+                                    cleared = True
+                                    logger.info(f"Moved orphan target to backup: {bdst}")
+                                except Exception as mv_err:
+                                    logger.error(f"Cannot move orphan target {dst}: {mv_err}")
                         if not cleared:
                             failed_count += 1
                             continue
@@ -2903,6 +2951,7 @@ class EbookTab(BaseTab):
                     ok, err = _safe_rename(cur, dst)
                     if ok:
                         frag['output_path'] = dst
+                        _retarget_protected(cur, dst)
                         progress = True
                     else:
                         failed_count += 1
@@ -3281,7 +3330,6 @@ class EbookTab(BaseTab):
 
         pos_by_index = {f['index']: i for i, f in enumerate(self._ebook_fragments)}
 
-        target_sr = 44100
         import torch
         import torchaudio.functional as TAF
 
@@ -3298,6 +3346,8 @@ class EbookTab(BaseTab):
                 f.get('text', '').strip() for f in ordered if f.get('text', '').strip()
             )
             speaker = ordered[0].get('speaker', '')
+            target_sr = _enhanced_fragments_sample_rate(ordered) or 44100
+            enhanced_parts = [f for f in ordered if f.get('audio_enhanced')]
 
             parts: List[np.ndarray] = []
             loaded_count = 0
@@ -3346,6 +3396,9 @@ class EbookTab(BaseTab):
                 'output_path': merged_audio_path,
                 'error_msg': None,
             }
+            if merged_status == 'done' and enhanced_parts:
+                merged_frag['audio_enhanced'] = True
+                merged_frag['audio_enhancement_model'] = enhanced_parts[0].get('audio_enhancement_model')
 
             group_indices = {f['index'] for f in ordered}
             indices_to_remove |= group_indices
@@ -3582,7 +3635,7 @@ class EbookTab(BaseTab):
 
         try:
             all_audio = []
-            sr = 44100
+            sr = _enhanced_fragments_sample_rate(done_frags) or 44100
             import torch
             import torchaudio.functional as TAF
             for i, frag in enumerate(done_frags):
@@ -4035,14 +4088,15 @@ class EbookTab(BaseTab):
     def _build_preview_audio(
             self, done_frags: List[Dict], normalize: bool, silence_ms: int
     ) -> Optional[Tuple[np.ndarray, int, List[Tuple[int, int, int]]]]:
-        target_sr = None
-        for frag in done_frags:
-            try:
-                info_sf = sf.info(frag['output_path'])
-                target_sr = int(info_sf.samplerate)
-                break
-            except Exception:
-                pass
+        target_sr = _enhanced_fragments_sample_rate(done_frags)
+        if target_sr is None:
+            for frag in done_frags:
+                try:
+                    info_sf = sf.info(frag['output_path'])
+                    target_sr = int(info_sf.samplerate)
+                    break
+                except Exception:
+                    pass
         if target_sr is None:
             target_sr = 44100
 
