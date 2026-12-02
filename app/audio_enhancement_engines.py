@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -328,6 +329,18 @@ def _resample_audio(data: np.ndarray, source_rate: int, target_rate: int) -> np.
         return _fit_audio_length(data, target_len)
 
 
+_LIVE_WORKERS = weakref.WeakSet()
+
+
+def is_audio_enhancement_running() -> bool:
+    for worker in list(_LIVE_WORKERS):
+        try:
+            if worker.isRunning():
+                return True
+        except RuntimeError:
+            continue
+    return False
+
 class AudioEnhancementWorker(QThread):
     progress = pyqtSignal(int, int, str)
     fragment_done = pyqtSignal(dict)
@@ -343,6 +356,7 @@ class AudioEnhancementWorker(QThread):
         self._process = None
         self._temp_dir = None
         self._cancelled = False
+        _LIVE_WORKERS.add(self)
 
     def cancel(self):
         self._cancelled = True
@@ -361,7 +375,7 @@ class AudioEnhancementWorker(QThread):
         self.progress.emit(int(current), int(total), str(message))
 
     def _run_backend(self, manifest_path: Path, python_path: Path, script_path: Path,
-                     total_tasks: int) -> None:
+                     total_tasks: int, poll_callback=None) -> None:
         if not python_path.is_file():
             raise RuntimeError(
                 "The selected model environment is not installed. Run install\\install_audio_enhancement.bat and install this model."
@@ -397,6 +411,7 @@ class AudioEnhancementWorker(QThread):
         completed_tasks = 0
         ended = False
         start_time = time.monotonic()
+        last_poll = start_time
         while not ended:
             if self._is_cancelled() and self._process.poll() is None:
                 self._process.kill()
@@ -412,12 +427,18 @@ class AudioEnhancementWorker(QThread):
                     completed_tasks += 1
                     last_status = line[len("[progress] "):]
                     self._emit_progress(completed_tasks, total_tasks, last_status)
+                    if poll_callback is not None:
+                        poll_callback()
+                        last_poll = time.monotonic()
                 elif line.startswith("[status] "):
                     last_status = line[len("[status] "):]
                     self._emit_progress(completed_tasks, total_tasks, last_status)
                 elif line.startswith("[error] "):
                     last_status = line[len("[error] "):]
                     self._emit_progress(completed_tasks, total_tasks, last_status)
+            if poll_callback is not None and not ended and time.monotonic() - last_poll >= 1.0:
+                poll_callback()
+                last_poll = time.monotonic()
             if time.monotonic() - start_time > 43200 and self._process.poll() is None:
                 self._process.kill()
                 raise RuntimeError("Audio enhancement exceeded the 12-hour time limit.")
@@ -651,6 +672,49 @@ class AudioEnhancementWorker(QThread):
             result[mask, channel] = (accum[mask, channel] / weights[mask, channel]).astype(np.float32)
         return result
 
+    def _finalize_ready_fragments(self, fragment_meta: Dict, finished: Dict[int, bool],
+                                  final: bool = False) -> None:
+        for index, meta in fragment_meta.items():
+            if index in finished:
+                continue
+            if self._is_cancelled():
+                if final:
+                    raise InterruptedError("Audio enhancement was cancelled.")
+                return
+            if not final:
+                if not meta["tasks"]:
+                    continue
+                now = time.time()
+                ready = True
+                for task in meta["tasks"]:
+                    out_path = Path(task["output_path"])
+                    try:
+                        if (not out_path.is_file()
+                                or out_path.stat().st_size <= 44
+                                or now - out_path.stat().st_mtime < 0.5):
+                            ready = False
+                            break
+                    except OSError:
+                        ready = False
+                        break
+                if not ready:
+                    continue
+            try:
+                result = self._reassemble(meta)
+                sf.write(meta["output"], result, meta["output_sample_rate"], subtype="PCM_24")
+            except Exception as exc:
+                if final:
+                    finished[index] = False
+                    self.fragment_done.emit({"index": index, "ok": False, "error": str(exc)})
+                continue
+            finished[index] = True
+            self.fragment_done.emit({
+                "index": index, "ok": True,
+                "output_path": meta["output"],
+                "source_path": meta["source"],
+                "model_id": self.model_id,
+            })
+
     def run(self):
         self._temp_dir = Path(tempfile.mkdtemp(prefix="audio_enhancement_"))
         try:
@@ -672,23 +736,13 @@ class AudioEnhancementWorker(QThread):
             manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
             script_path = Path(__file__).parent / "audio_enhancement_backends" / spec["backend"]
             self._emit_progress(0, len(tasks), "Loading model and preparing audio...")
-            self._run_backend(manifest_path, _python_for(spec), script_path, len(tasks))
-            successes = 0
-            for index, meta in fragment_meta.items():
-                if self._is_cancelled():
-                    raise InterruptedError("Audio enhancement was cancelled.")
-                try:
-                    result = self._reassemble(meta)
-                    sf.write(meta["output"], result, meta["output_sample_rate"], subtype="PCM_24")
-                    self.fragment_done.emit({
-                        "index": index, "ok": True,
-                        "output_path": meta["output"],
-                        "source_path": meta["source"],
-                        "model_id": self.model_id,
-                    })
-                    successes += 1
-                except Exception as exc:
-                    self.fragment_done.emit({"index": index, "ok": False, "error": str(exc)})
+            finished: Dict[int, bool] = {}
+            self._run_backend(
+                manifest_path, _python_for(spec), script_path, len(tasks),
+                lambda: self._finalize_ready_fragments(fragment_meta, finished),
+            )
+            self._finalize_ready_fragments(fragment_meta, finished, final=True)
+            successes = sum(1 for ok in finished.values() if ok)
             self.completed.emit(successes > 0, f"Audio enhancement completed: {successes}/{len(fragment_meta)} fragment(s).")
         except InterruptedError as exc:
             self.completed.emit(False, str(exc))
@@ -1039,14 +1093,18 @@ class AudioEnhancementPanel:
         else:
             fragments = list(tab._ebook_fragments)
             checked = {f.get("index") for f in tab._get_checked_ebook_fragments()}
-        successful = [f for f in fragments if f.get("status") == "done" and f.get("output_path")]
-        if not successful:
+        eligible = [f for f in fragments if f.get("status") == "done" and f.get("output_path")]
+        if not eligible:
             QMessageBox.information(self.main, "Audio Enhancement", "There are no successfully generated audio fragments in the active list.")
+            return
+        successful = [f for f in eligible if not f.get("audio_enhanced")]
+        if not successful:
+            QMessageBox.information(self.main, "Audio Enhancement", "All successfully generated fragments have already been enhanced.")
             return
         prompt = QMessageBox(self.main)
         prompt.setWindowTitle("Choose fragments")
         prompt.setText("Which successfully generated fragments should be enhanced?")
-        prompt.setInformativeText("Only fragments with completed TTS audio are eligible.")
+        prompt.setInformativeText("Only fragments with completed TTS audio that have not been enhanced yet are eligible.")
         all_button = prompt.addButton("All successful fragments", QMessageBox.ButtonRole.AcceptRole)
         selected_button = prompt.addButton("Checked fragments only", QMessageBox.ButtonRole.AcceptRole)
         prompt.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
@@ -1059,7 +1117,7 @@ class AudioEnhancementPanel:
         else:
             return
         if not chosen:
-            QMessageBox.information(self.main, "Audio Enhancement", "No checked, successfully generated fragments were found.")
+            QMessageBox.information(self.main, "Audio Enhancement", "No checked fragments that still need enhancement were found.")
             return
         model_id = self.model_combo.currentData()
         spec = MODEL_REGISTRY[model_id]
@@ -1084,8 +1142,54 @@ class AudioEnhancementPanel:
                 f"The model files for {spec['label']} are missing or incomplete.\n\nRun install\\install_audio_enhancement.bat and install this model.",
             )
             return
+        main = self.main
+        synthesis_active = bool(getattr(main, "_is_running", False)) or any(
+            getattr(t, "_is_running", False) for t in (main.srt_tab, main.ebook_tab)
+        )
+        if not synthesis_active and main._is_backend_loaded(main._backend):
+            box = QMessageBox(main)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("Unload TTS model")
+            box.setText(f"The TTS model {main._backend.display_name} is still loaded in memory.")
+            box.setInformativeText(
+                "Unload it before running Audio Enhancement to free GPU memory?\n"
+                "You will need to reload it before generating speech again."
+            )
+            unload_button = box.addButton("Unload and continue", QMessageBox.ButtonRole.AcceptRole)
+            keep_button = box.addButton("Keep loaded and continue", QMessageBox.ButtonRole.AcceptRole)
+            box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            answer = box.clickedButton()
+            if answer is unload_button:
+                self.start_button.setEnabled(False)
+                self.model_combo.setEnabled(False)
+                self.status_label.setText("Unloading TTS model...")
+                main._unload_model_async(
+                    lambda error: self._after_tts_unload(tab, chosen, model_id, model_settings, error)
+                )
+                return
+            if answer is not keep_button:
+                return
+        self._launch(tab, chosen, model_id, model_settings)
+
+    def _after_tts_unload(self, tab, chosen, model_id, model_settings, error):
+        self.start_button.setEnabled(True)
+        self.model_combo.setEnabled(True)
+        if error:
+            self.status_label.setText(f"TTS model unload failed: {error}")
+            return
+        self._launch(tab, chosen, model_id, model_settings)
+
+    def _launch(self, tab, chosen, model_id, model_settings):
+        if self.worker is not None and self.worker.isRunning():
+            return
         self._active_fragments = {int(f["index"]): f for f in chosen}
         self._active_tab = tab
+        self._eta_start_time = None
+        self._eta_start_done = 0
+        self._eta_last_time = None
+        self._eta_last_done = 0
+        before = tab._undo_begin()
         self.worker = AudioEnhancementWorker(
             chosen, model_id, self._chunk_settings(), model_settings, self.main
         )
@@ -1100,11 +1204,30 @@ class AudioEnhancementPanel:
         self.progress_bar.setMaximum(100)
         self.status_label.setText(f"Preparing {len(chosen)} fragment(s)...")
         self.worker.start()
+        tab._undo_commit("audio enhancement", before)
 
     def _on_progress(self, current: int, total: int, message: str):
         if total > 0:
             self.progress_bar.setValue(int(100 * min(current, total) / total))
-        self.status_label.setText(message)
+        text = message
+        if total > 0 and current >= 1:
+            now = time.monotonic()
+            if self._eta_start_time is None:
+                self._eta_start_time = now
+                self._eta_start_done = current
+                self._eta_last_time = now
+                self._eta_last_done = current
+            elif current > self._eta_last_done:
+                self._eta_last_time = now
+                self._eta_last_done = current
+            finished = self._eta_last_done - self._eta_start_done
+            remaining = total - self._eta_last_done
+            if finished >= 1 and remaining > 0:
+                eta_seconds = int((self._eta_last_time - self._eta_start_time) / finished * remaining)
+                hours, rest = divmod(eta_seconds, 3600)
+                minutes, seconds = divmod(rest, 60)
+                text = f"{message}  ~{hours:02d}:{minutes:02d}:{seconds:02d} left"
+        self.status_label.setText(text)
 
     def _save_active_session(self, include_manual: bool = False):
         tab = self._active_tab
