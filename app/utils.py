@@ -456,6 +456,21 @@ def _trim_silence_wav(path: str) -> None:
         return
     sf.write(path, trimmed, sr, subtype="PCM_16")
 
+def _enhanced_fragments_sample_rate(fragments: List[Dict]) -> Optional[int]:
+    best = 0
+    for frag in fragments:
+        if not frag.get("audio_enhanced"):
+            continue
+        path = frag.get("output_path")
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            rate = int(sf.info(path).samplerate)
+        except Exception:
+            continue
+        best = max(best, rate)
+    return best or None
+
 def _peak_normalize(audio: np.ndarray, target_dbfs: float = -0.7) -> np.ndarray:
     if audio is None or len(audio) == 0:
         return audio
