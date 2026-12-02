@@ -60,7 +60,7 @@ from utils import (
     _detect_srt_language, _convert_numbers_in_text, _number_words_supported,
     _ms_to_ts, _fmt, _fmt_ms,
     _get_wav_duration, _open_file,
-    _ref_audio_hash, _audio_info_str,
+    _ref_audio_hash, _audio_info_str, _enhanced_fragments_sample_rate,
 )
 from workers import (
     TTSWorker,
@@ -2440,6 +2440,50 @@ class SrtTab(BaseTab):
                             time.sleep(delay)
                 return False, last_exc
 
+            protected_keys = ("audio_enhancement_original_path", "audio_enhancement_previous_path")
+
+            def _is_protected(path: str) -> bool:
+                key = _norm(path)
+                for other in self._fragments:
+                    for protected_key in protected_keys:
+                        value = other.get(protected_key)
+                        if value and _norm(value) == key:
+                            return True
+                return False
+
+            def _retarget_protected(old_path: str, new_path: str) -> None:
+                old_key = _norm(old_path)
+                for other in self._fragments:
+                    for protected_key in protected_keys:
+                        value = other.get(protected_key)
+                        if value and _norm(value) == old_key:
+                            other[protected_key] = new_path
+
+            def _relocate_protected(path: str) -> Optional[str]:
+                keep_dir = os.path.join(os.path.dirname(path), "audio_enhanced", "_originals")
+                try:
+                    os.makedirs(keep_dir, exist_ok=True)
+                except OSError as mk_err:
+                    logger.warning(f"Cannot create originals folder {keep_dir}: {mk_err}")
+                    return None
+                stem, ext = os.path.splitext(os.path.basename(path))
+                candidate = os.path.join(keep_dir, f"{stem}{ext}")
+                n = 1
+                while os.path.exists(candidate):
+                    candidate = os.path.join(keep_dir, f"{stem}_{n}{ext}")
+                    n += 1
+                try:
+                    self._file_watcher.removePath(path)
+                except Exception:
+                    pass
+                ok, err = _safe_rename(path, candidate)
+                if not ok:
+                    logger.warning(f"Cannot relocate protected audio {path}: {err}")
+                    return None
+                _retarget_protected(path, candidate)
+                logger.info(f"Relocated original audio {path} -> {candidate}")
+                return candidate
+
             owned: Set[str] = {
                 _norm(f['output_path']) for f in self._fragments if f.get('output_path')
             }
@@ -2450,7 +2494,7 @@ class SrtTab(BaseTab):
                 root, ext = os.path.splitext(src)
                 candidate = f"{root}.__reorder__{ext}"
                 n = 1
-                while os.path.exists(candidate) or _norm(candidate) in owned:
+                while os.path.exists(candidate) or _norm(candidate) in owned or _is_protected(candidate):
                     candidate = f"{root}.__reorder__{n}{ext}"
                     n += 1
                 return candidate
@@ -2474,6 +2518,7 @@ class SrtTab(BaseTab):
                 if ok:
                     frag['output_path'] = tmp
                     owned.add(_norm(tmp))
+                    _retarget_protected(src, tmp)
                 else:
                     logger.warning(f"Reorder phase 1 failed for {src}: {err}")
 
@@ -2500,21 +2545,24 @@ class SrtTab(BaseTab):
                             next_pending.append(frag)
                             continue
                         cleared = False
-                        try:
-                            os.remove(dst)
-                            cleared = True
-                            logger.info(f"Removed orphan reorder target: {dst}")
-                        except Exception as rm_err:
-                            logger.warning(f"Cannot remove orphan target {dst}: {rm_err}")
-                        if not cleared:
+                        if _is_protected(dst):
+                            cleared = _relocate_protected(dst) is not None
+                        else:
                             try:
-                                os.makedirs(backup_dir, exist_ok=True)
-                                bdst = os.path.join(backup_dir, f"{ts}_{os.path.basename(dst)}")
-                                shutil.move(dst, bdst)
+                                os.remove(dst)
                                 cleared = True
-                                logger.info(f"Moved orphan target to backup: {bdst}")
-                            except Exception as mv_err:
-                                logger.error(f"Cannot move orphan target {dst}: {mv_err}")
+                                logger.info(f"Removed orphan reorder target: {dst}")
+                            except Exception as rm_err:
+                                logger.warning(f"Cannot remove orphan target {dst}: {rm_err}")
+                            if not cleared:
+                                try:
+                                    os.makedirs(backup_dir, exist_ok=True)
+                                    bdst = os.path.join(backup_dir, f"{ts}_{os.path.basename(dst)}")
+                                    shutil.move(dst, bdst)
+                                    cleared = True
+                                    logger.info(f"Moved orphan target to backup: {bdst}")
+                                except Exception as mv_err:
+                                    logger.error(f"Cannot move orphan target {dst}: {mv_err}")
                         if not cleared:
                             failed_count += 1
                             continue
@@ -2522,6 +2570,7 @@ class SrtTab(BaseTab):
                     ok, err = _safe_rename(cur, dst)
                     if ok:
                         frag['output_path'] = dst
+                        _retarget_protected(cur, dst)
                         progress = True
                     else:
                         failed_count += 1
@@ -2861,7 +2910,8 @@ class SrtTab(BaseTab):
             srt_end = fragments[-1].get('srt_end_ms', end_ms) or end_ms
         speaker = fragments[0].get('speaker', '')
 
-        target_sr = 44100
+        target_sr = _enhanced_fragments_sample_rate(fragments) or 44100
+        enhanced_parts = [] if drop_audio else [f for f in fragments if f.get('audio_enhanced')]
         parts: List[np.ndarray] = []
         loaded_count = 0
         import torch
@@ -2925,6 +2975,9 @@ class SrtTab(BaseTab):
             'output_path': merged_audio_path,
             'error_msg': None,
         }
+        if merged_status == 'done' and enhanced_parts:
+            merged_frag['audio_enhanced'] = True
+            merged_frag['audio_enhancement_model'] = enhanced_parts[0].get('audio_enhancement_model')
 
         self._fragments = [f for f in self._fragments if f['index'] not in indices_to_remove]
         self._fragments.insert(insert_pos, merged_frag)
@@ -2981,7 +3034,6 @@ class SrtTab(BaseTab):
 
         self.main._stop_play()
 
-        target_sr = 44100
         all_group_indices: set = set()
         for g in groups:
             for f in g:
@@ -2998,6 +3050,8 @@ class SrtTab(BaseTab):
             end_ms = group[-1].get('end_ms', 0) or 0
             srt_end = group[-1].get('srt_end_ms', end_ms) or end_ms
             speaker = group[0].get('speaker', '')
+            target_sr = _enhanced_fragments_sample_rate(group) or 44100
+            enhanced_parts = [f for f in group if f.get('audio_enhanced')]
 
             parts: List[np.ndarray] = []
             loaded_count = 0
@@ -3052,6 +3106,9 @@ class SrtTab(BaseTab):
                     'error_msg': None,
                 },
             })
+            if merged_status == 'done' and enhanced_parts:
+                prepared[-1]['frag']['audio_enhanced'] = True
+                prepared[-1]['frag']['audio_enhancement_model'] = enhanced_parts[0].get('audio_enhancement_model')
 
         leader_map: Dict[int, Dict] = {p['leader_idx']: p for p in prepared}
 
@@ -5223,7 +5280,9 @@ class SrtTab(BaseTab):
             return
 
         _set_last_dir("output", out_path)
-        sample_rate = 44100
+        enhanced_sr = _enhanced_fragments_sample_rate(self._fragments)
+        sample_rate = enhanced_sr or 44100
+        self._lektor_output_sr = enhanced_sr
         offset_ms = self._offset_spin.value()
         lektor_wav = os.path.join(self._output_dir, "_lektor_track_tmp.wav")
         lektor_vol = self._lektor_vol.value() / 100.0
@@ -5415,6 +5474,12 @@ class SrtTab(BaseTab):
                 "-af", f"volume={lektor_vol:.2f}"
             ])
 
+        output_sr = getattr(self, "_lektor_output_sr", None)
+        if output_sr:
+            if keep_original_track and has_video_audio:
+                cmd.extend(["-ar:a:1", str(int(output_sr))])
+            else:
+                cmd.extend(["-ar", str(int(output_sr))])
         cmd.append(out_path)
 
         logger.info(f"ffmpeg cmd: {' '.join(cmd)}")
