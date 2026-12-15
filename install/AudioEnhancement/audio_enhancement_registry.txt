@@ -1,0 +1,6 @@
+# model_id|display_name|venv_name|installer|state_marker|runtime
+nvidia/Real-time_RE-USE|NVIDIA Real-time RE-USE|venv_audio_re_use|re-use.bat|audio_enhancement_re_use.ok|windows
+nvidia/NVIDIA-NemotronLabs-RE-USE|NVIDIA NemotronLabs RE-USE|venv_audio_re_use|re-use.bat|audio_enhancement_re_use.ok|windows
+TigreGotico/audiosronnx-lavasr|AudioSRONNX LAVASR|venv_audio_lavasr|lavasr.bat|audio_enhancement_lavasr.ok|windows
+cstr/Sidon-GGUF|SaruLab Sidon v0.1 (GGUF - selectable precision)|venv_audio_sidon|sidon.bat|audio_enhancement_sidon.ok|windows
+mhavo/mossformer2-sr-48k-onnx|MossFormer2 SR 48K (ONNX)|venv_audio_mossformer2_sr|mossformer2_sr.bat|audio_enhancement_mossformer2_sr.ok|windows
