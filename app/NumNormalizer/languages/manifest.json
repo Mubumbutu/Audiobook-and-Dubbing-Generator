@@ -1,0 +1,20 @@
+{
+  "pl": {
+    "name": "Polski",
+    "module": "NumNormalizer.languages.pl.adapter",
+    "class": "PolishAdapter",
+    "capabilities": ["numbers", "decimals", "dates", "years", "times", "currencies", "percentages", "measurements", "alphanumeric_codes"]
+  },
+  "en": {
+    "name": "English",
+    "module": "NumNormalizer.languages.en.adapter",
+    "class": "EnglishAdapter",
+    "capabilities": ["numbers", "decimals", "dates", "years", "times", "currencies", "percentages", "measurements", "alphanumeric_codes"]
+  },
+  "de": {
+    "name": "Deutsch",
+    "module": "NumNormalizer.languages.de.adapter",
+    "class": "GermanAdapter",
+    "capabilities": ["numbers", "decimals", "dates", "years", "times", "currencies", "percentages", "measurements", "alphanumeric_codes"]
+  }
+}
